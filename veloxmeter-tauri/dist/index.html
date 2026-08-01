@@ -18,12 +18,14 @@
         padding: 16px 24px; background: var(--panel); border-bottom: 1px solid #334155; }
       .brand { display: flex; align-items: center; gap: 10px; }
       .brand h1 { font-size: 20px; margin: 0; }
-      .updated { color: var(--muted); font-size: 13px; margin-right: 12px; }
-      .refresh-btn { background: var(--accent); color: #fff; border: none; padding: 8px 16px;
+      .status { display: flex; align-items: center; gap: 12px; }
+      .updated { color: var(--muted); font-size: 13px; }
+      button { background: var(--accent); color: #fff; border: none; padding: 8px 16px;
         border-radius: 8px; cursor: pointer; font-size: 14px; }
+      button.ghost { background: var(--panel-2); }
       .banner { padding: 12px 24px; font-size: 14px; }
       .banner.error { background: rgba(239,68,68,.15); color: #fca5a5; }
-      .grid { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+      .grid { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr));
         gap: 18px; padding: 24px; }
       .empty { grid-column: 1/-1; color: var(--muted); text-align: center; padding: 48px; }
       .card { background: var(--panel); border: 1px solid #334155; border-radius: 14px;
@@ -31,25 +33,37 @@
       .card-failed { border-color: var(--red); }
       .card-head h2 { margin: 0; font-size: 18px; text-transform: capitalize; }
       .card-desc { color: var(--muted); font-size: 13px; }
-      .metrics { display: flex; flex-direction: column; gap: 16px; }
-      .metric-name { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+      .group-title { font-size: 12px; color: var(--muted); text-transform: uppercase;
+        letter-spacing: .5px; margin-top: 6px; }
+      .quota { display: flex; flex-direction: column; gap: 6px; }
+      .quota-name { font-size: 14px; font-weight: 600; }
       .progress { display: flex; align-items: center; gap: 2px; font-family: Consolas, monospace;
         font-size: 18px; letter-spacing: 1px; }
       .progress .bracket { color: var(--muted); }
       .seg { width: 16px; height: 18px; border-radius: 2px; display: inline-block; }
       .seg.green { background: var(--green); } .seg.yellow { background: var(--yellow); }
       .seg.red { background: var(--red); } .seg.empty { background: var(--panel-2); }
-      .metric-vals { margin-top: 6px; font-size: 14px; }
-      .used { font-weight: 700; } .total { color: var(--muted); }
+      .vals { font-size: 14px; } .used { font-weight: 700; } .total { color: var(--muted); }
       .pct { color: var(--muted); margin-left: 6px; }
-      .metric-detail { margin-top: 4px; font-size: 12px; color: var(--muted); }
       .card-error { color: #fca5a5; font-size: 14px; background: rgba(239,68,68,.1);
         padding: 10px 12px; border-radius: 8px; }
-      .card-foot { border-top: 1px solid #334155; padding-top: 10px; }
-      .method-tag { font-size: 12px; color: var(--muted); background: var(--panel-2);
+      .card-foot { border-top: 1px solid #334155; padding-top: 10px;
+        display: flex; justify-content: space-between; }
+      .tag { font-size: 12px; color: var(--muted); background: var(--panel-2);
         padding: 4px 10px; border-radius: 999px; }
       .app-footer { text-align: center; color: var(--muted); font-size: 12px;
         padding: 14px; border-top: 1px solid #334155; }
+      .settings { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none;
+        align-items: center; justify-content: center; }
+      .settings.open { display: flex; }
+      .modal { background: var(--panel); border: 1px solid #334155; border-radius: 14px;
+        padding: 24px; width: 420px; display: flex; flex-direction: column; gap: 16px; }
+      .modal h3 { margin: 0; }
+      .field { display: flex; flex-direction: column; gap: 6px; }
+      .field label { font-size: 13px; color: var(--muted); }
+      .field input, .field select { background: var(--panel-2); border: 1px solid #334155;
+        color: var(--text); padding: 8px; border-radius: 8px; font-size: 14px; }
+      .modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
     </style>
   </head>
   <body>
@@ -58,13 +72,45 @@
         <div class="brand"><span>⏱️</span><h1>VeloxMeter</h1></div>
         <div class="status">
           <span class="updated" id="updated"></span>
-          <button class="refresh-btn" id="refresh">刷新</button>
+          <button class="ghost" id="open-settings">设置</button>
+          <button id="refresh">刷新</button>
         </div>
       </header>
       <div class="banner error" id="banner" style="display:none"></div>
       <main class="grid" id="grid"></main>
       <footer class="app-footer">VeloxMeter · VeloxLLM 生态 · 数据完全本地获取</footer>
     </div>
+
+    <div class="settings" id="settings">
+      <div class="modal">
+        <h3>设置</h3>
+        <div class="field">
+          <label>执行模式 (Execution Mode)</label>
+          <select id="mode">
+            <option value="local">Local</option>
+            <option value="proxy">Proxy</option>
+            <option value="ssh">SSH</option>
+          </select>
+        </div>
+        <div class="field" id="proxy-field" style="display:none">
+          <label>Proxy URL</label>
+          <input id="proxy-url" placeholder="http://127.0.0.1:7890" />
+        </div>
+        <div class="field" id="ssh-field" style="display:none">
+          <label>SSH Host</label>
+          <input id="ssh-host" placeholder="192.168.1.10" />
+        </div>
+        <div class="field">
+          <label>刷新间隔 (秒)</label>
+          <input id="interval" type="number" value="300" />
+        </div>
+        <div class="modal-actions">
+          <button class="ghost" id="cancel">取消</button>
+          <button id="save">保存</button>
+        </div>
+      </div>
+    </div>
+
     <script>
       const REFRESH_MS = 30000;
       const SEGMENTS = 10;
@@ -72,39 +118,50 @@
       const banner = document.getElementById("banner");
       const updated = document.getElementById("updated");
 
-      function colorOf(p) {
-        return p > 90 ? "red" : p >= 70 ? "yellow" : "green";
-      }
+      function colorOf(p) { return p > 90 ? "red" : p >= 70 ? "yellow" : "green"; }
       function bar(percent) {
         const filled = Math.round((percent / 100) * SEGMENTS);
         let s = "[";
-        for (let i = 0; i < SEGMENTS; i++) {
+        for (let i = 0; i < SEGMENTS; i++)
           s += `<span class="seg ${i < filled ? colorOf(percent) : "empty"}"></span>`;
-        }
         return s + "]";
+      }
+      function groupByGranularity(quotas) {
+        const map = new Map();
+        for (const q of quotas) {
+          const g = (q.granularity && q.granularity.label) ? q.granularity.label : "default";
+          if (!map.has(g)) map.set(g, []);
+          map.get(g).push(q);
+        }
+        return map;
       }
       function cardHTML(p) {
         if (p.error) {
           return `<section class="card card-failed">
             <div class="card-head"><h2>${p.name}</h2><span class="card-desc">${p.description}</span></div>
             <div class="card-error">⚠ ${p.error}</div>
-            <div class="card-foot"><span class="method-tag">方式：${p.method}</span></div></section>`;
+            <div class="card-foot"><span class="tag">方式：${p.method}</span><span class="tag">模式：${p.mode}</span></div>
+          </section>`;
         }
-        const metrics = p.metrics.map((m) => `
-          <div class="metric">
-            <div class="metric-name">${m.name}</div>
-            <div class="progress">${bar(m.percentage)}</div>
-            <div class="metric-vals">
-              <span class="used">$${m.used.toFixed(2)}</span><span class="sep"> / </span>
-              <span class="total">$${m.total.toFixed(2)}</span>
-              <span class="pct">${m.percentage.toFixed(1)}%</span>
-            </div>
-            ${m.detail ? `<div class="metric-detail">${m.detail}</div>` : ""}
-          </div>`).join("");
+        const groups = groupByGranularity(p.quotas);
+        let body = "";
+        for (const [g, items] of groups) {
+          body += `<div class="group-title">${g}</div>`;
+          for (const m of items) {
+            body += `<div class="quota">
+              <div class="quota-name">${m.name}</div>
+              <div class="progress">${bar(m.percentage)}</div>
+              <div class="vals"><span class="used">${m.used.toFixed(2)}</span>
+                <span> / </span><span class="total">${m.total.toFixed(2)} ${m.unit}</span>
+                <span class="pct">${m.percentage.toFixed(1)}%</span></div>
+            </div>`;
+          }
+        }
         return `<section class="card">
           <div class="card-head"><h2>${p.name}</h2><span class="card-desc">${p.description}</span></div>
-          <div class="metrics">${metrics}</div>
-          <div class="card-foot"><span class="method-tag">方式：${p.method}</span></div></section>`;
+          <div class="metrics">${body}</div>
+          <div class="card-foot"><span class="tag">方式：${p.method}</span><span class="tag">模式：${p.mode}</span></div>
+        </section>`;
       }
 
       async function refresh() {
@@ -122,6 +179,33 @@
           banner.textContent = "加载失败：" + e.message;
         }
       }
+
+      // Settings modal wiring.
+      const settings = document.getElementById("settings");
+      const modeSel = document.getElementById("mode");
+      document.getElementById("open-settings").onclick = async () => {
+        const cfg = await (await fetch("/api/config")).json();
+        modeSel.value = cfg.execution_mode ? cfg.execution_mode.kind || "local" : "local";
+        document.getElementById("interval").value = cfg.refresh_interval_secs || 300;
+        settings.classList.add("open");
+        syncFields();
+      };
+      modeSel.onchange = syncFields;
+      function syncFields() {
+        const m = modeSel.value;
+        document.getElementById("proxy-field").style.display = m === "proxy" ? "flex" : "none";
+        document.getElementById("ssh-field").style.display = m === "ssh" ? "flex" : "none";
+      }
+      document.getElementById("cancel").onclick = () => settings.classList.remove("open");
+      document.getElementById("save").onclick = async () => {
+        const payload = { execution_mode_kind: modeSel.value,
+          refresh_interval_secs: Number(document.getElementById("interval").value) };
+        await fetch("/api/config", { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        settings.classList.remove("open");
+        refresh();
+      };
+
       document.getElementById("refresh").onclick = refresh;
       refresh();
       setInterval(refresh, REFRESH_MS);

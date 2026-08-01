@@ -1,17 +1,18 @@
-//! Zed AI provider: Included Credit + Custom Spending Limit.
+//! Zed AI provider: fine-grained quotas per type × time granularity.
 
 use async_trait::async_trait;
 
 use crate::error::{ProviderError, Result};
 use crate::fetch;
 use crate::provider::UsageProvider;
-use crate::usage::{FetchMethod, UsageInfo};
+use crate::usage::{ExecutionMode, FetchMethod, TimeGranularity, UsageQuota};
 
 /// Default Zed AI usage API endpoint (overridable via `ZED_URL`).
 const DEFAULT_API: &str = "https://api.zed.dev/v1/usage";
 const DEFAULT_PAGE: &str = "https://zed.dev/account/usage";
 
-/// Provider for Zed AI. Reports included credit and the custom spending cap.
+/// Provider for Zed AI. Reports Included Credit and Custom Spending Limit,
+/// broken down per model when available.
 pub struct ZedAiProvider {
     api_url: String,
     page_url: String,
@@ -46,10 +47,13 @@ impl UsageProvider for ZedAiProvider {
         vec![FetchMethod::Api, FetchMethod::CookieCurl]
     }
 
-    async fn fetch_usage(&self, method: &FetchMethod) -> Result<Vec<UsageInfo>> {
-        match method {
+    async fn fetch_usage(
+        &self,
+        method: &FetchMethod,
+        mode: &ExecutionMode,
+    ) -> Result<Vec<UsageQuota>> {
+        let body = match method {
             FetchMethod::Api => {
-                // Zed accepts either ZED_TOKEN or ZED_API_KEY.
                 let token = std::env::var("ZED_TOKEN")
                     .or_else(|_| std::env::var("ZED_API_KEY"))
                     .map_err(|_| {
@@ -58,8 +62,7 @@ impl UsageProvider for ZedAiProvider {
                         )
                     })?;
                 let auth = format!("Bearer {token}");
-                let body = fetch::fetch_via_api(&self.api_url, &auth, &[]).await?;
-                parse_api_body(&body)
+                fetch::fetch_via_api(&self.api_url, &auth, &[], mode)?
             }
             FetchMethod::CookieCurl => {
                 let cookie = fetch::require_env("ZED_COOKIE")?;
@@ -68,21 +71,37 @@ impl UsageProvider for ZedAiProvider {
                 } else {
                     self.page_url.clone()
                 };
-                let body = fetch::fetch_via_cookie_curl(&url, &cookie).await?;
-                parse_api_body(&body)
+                fetch::fetch_via_cookie_curl(&url, &cookie, mode)?
             }
-            FetchMethod::Browser => {
-                let body = fetch::fetch_via_browser(&self.page_url).await?;
-                parse_api_body(&body)
-            }
-        }
+            FetchMethod::Browser => fetch::fetch_via_browser(&self.page_url).await?,
+        };
+        parse_api_body(&body)
     }
 }
 
-/// Parse the Zed AI usage JSON into the two credit metrics.
-fn parse_api_body(body: &str) -> Result<Vec<UsageInfo>> {
+/// Parse the Zed AI usage JSON into fine-grained quotas.
+fn parse_api_body(body: &str) -> Result<Vec<UsageQuota>> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(ProviderError::from)?;
 
+    let mut quotas = Vec::new();
+
+    // Per-model breakdown when present.
+    if let Some(models) = v.get("models").and_then(|x| x.as_array()) {
+        for m in models {
+            let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("Model");
+            let used = m.get("used").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let total = m.get("limit").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            quotas.push(UsageQuota::new(
+                name,
+                TimeGranularity::Monthly,
+                used,
+                total,
+                "USD",
+            ));
+        }
+    }
+
+    // Included credit.
     let credit_total = v
         .get("included_credit")
         .and_then(|x| x.as_f64())
@@ -93,7 +112,15 @@ fn parse_api_body(body: &str) -> Result<Vec<UsageInfo>> {
         .and_then(|x| x.as_f64())
         .or_else(|| v.get("includedCreditUsed").and_then(|x| x.as_f64()))
         .unwrap_or(0.0);
+    quotas.push(UsageQuota::new(
+        "Included Credit",
+        TimeGranularity::Monthly,
+        credit_used,
+        credit_total,
+        "USD",
+    ));
 
+    // Custom spending limit.
     let cap_total = v
         .get("spending_limit")
         .and_then(|x| x.as_f64())
@@ -104,20 +131,13 @@ fn parse_api_body(body: &str) -> Result<Vec<UsageInfo>> {
         .and_then(|x| x.as_f64())
         .or_else(|| v.get("spendingUsed").and_then(|x| x.as_f64()))
         .unwrap_or(0.0);
+    quotas.push(UsageQuota::new(
+        "Custom Spending Limit",
+        TimeGranularity::Monthly,
+        cap_used,
+        cap_total,
+        "USD",
+    ));
 
-    let reset = v
-        .get("reset_at")
-        .and_then(|x| x.as_str())
-        .or_else(|| v.get("resetAt").and_then(|x| x.as_str()))
-        .map(|s| format!("Reset: {s}"));
-
-    let credit = UsageInfo::new("Included Credit", credit_used, credit_total);
-    let cap = UsageInfo::new("Custom Spending Limit", cap_used, cap_total);
-
-    let credit = match &reset {
-        Some(r) => credit.with_detail(r.clone()),
-        None => credit,
-    };
-
-    Ok(vec![credit, cap])
+    Ok(quotas)
 }

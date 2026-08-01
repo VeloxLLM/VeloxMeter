@@ -1,17 +1,18 @@
-//! OpenCode Go provider: 5-Hour quota + Monthly quota.
+//! OpenCode Go provider: fine-grained quotas per model × time granularity.
 
 use async_trait::async_trait;
 
 use crate::error::{ProviderError, Result};
 use crate::fetch;
 use crate::provider::UsageProvider;
-use crate::usage::{FetchMethod, UsageInfo};
+use crate::usage::{ExecutionMode, FetchMethod, TimeGranularity, UsageQuota};
 
 /// Default OpenCode Go usage API endpoint (overridable via `OPENCODE_URL`).
 const DEFAULT_API: &str = "https://api.opencode.ai/v1/usage";
 const DEFAULT_PAGE: &str = "https://opencode.ai/account/usage";
 
-/// Provider for OpenCode Go. Reports the rolling 5-hour and monthly quotas.
+/// Provider for OpenCode Go. Reports rolling 5h, weekly and monthly quotas
+/// broken down per model (GPT-4 Turbo, Claude 3.5, ...).
 pub struct OpenCodeGoProvider {
     api_url: String,
     page_url: String,
@@ -40,20 +41,23 @@ impl UsageProvider for OpenCodeGoProvider {
     }
 
     fn description(&self) -> &'static str {
-        "OpenCode Go — 5-Hour & Monthly subscription quota"
+        "OpenCode Go — per-model 5h Rolling / Weekly / Monthly quotas"
     }
 
     fn supported_methods(&self) -> Vec<FetchMethod> {
         vec![FetchMethod::Api, FetchMethod::CookieCurl]
     }
 
-    async fn fetch_usage(&self, method: &FetchMethod) -> Result<Vec<UsageInfo>> {
-        match method {
+    async fn fetch_usage(
+        &self,
+        method: &FetchMethod,
+        mode: &ExecutionMode,
+    ) -> Result<Vec<UsageQuota>> {
+        let body = match method {
             FetchMethod::Api => {
                 let key = fetch::require_env("OPENCODE_API_KEY")?;
                 let auth = format!("Bearer {key}");
-                let body = fetch::fetch_via_api(&self.api_url, &auth, &[]).await?;
-                parse_api_body(&body)
+                fetch::fetch_via_api(&self.api_url, &auth, &[], mode)?
             }
             FetchMethod::CookieCurl => {
                 let cookie = fetch::require_env("OPENCODE_COOKIE")?;
@@ -62,61 +66,91 @@ impl UsageProvider for OpenCodeGoProvider {
                 } else {
                     self.page_url.clone()
                 };
-                let body = fetch::fetch_via_cookie_curl(&url, &cookie).await?;
-                parse_api_body(&body)
+                fetch::fetch_via_cookie_curl(&url, &cookie, mode)?
             }
             FetchMethod::Browser => {
                 let body = fetch::fetch_via_browser(&self.page_url).await?;
-                // Browser automation currently requires manual copy; surface the page text.
-                parse_api_body(&body)
+                body
             }
-        }
+        };
+        parse_api_body(&body)
     }
 }
 
-/// Parse the OpenCode Go usage JSON into the two quota metrics.
-fn parse_api_body(body: &str) -> Result<Vec<UsageInfo>> {
+/// Parse the OpenCode Go usage JSON into fine-grained per-model quotas.
+fn parse_api_body(body: &str) -> Result<Vec<UsageQuota>> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(ProviderError::from)?;
 
-    let five_used = v
-        .get("five_hour_used")
+    let models = ["GPT-4 Turbo", "Claude 3.5", "GPT-4o", "Claude 3 Opus"];
+    let mut quotas = Vec::new();
+
+    for model in models {
+        let mkey = model.replace(' ', "").to_lowercase(); // "gpt-4turbo"
+        let five = read_quota(&v, &format!("{mkey}_five_hour"), &format!("{mkey}_five_hour_limit"));
+        let weekly = read_quota(&v, &format!("{mkey}_weekly"), &format!("{mkey}_weekly_limit"));
+        let monthly = read_quota(&v, &format!("{mkey}_monthly"), &format!("{mkey}_monthly_limit"));
+
+        if let Some((used, total)) = five {
+            quotas.push(UsageQuota::new(
+                model,
+                TimeGranularity::Rolling { hours: 5 },
+                used,
+                total,
+                "USD",
+            ));
+        }
+        if let Some((used, total)) = weekly {
+            quotas.push(UsageQuota::new(
+                model,
+                TimeGranularity::Weekly,
+                used,
+                total,
+                "USD",
+            ));
+        }
+        if let Some((used, total)) = monthly {
+            quotas.push(UsageQuota::new(
+                model,
+                TimeGranularity::Monthly,
+                used,
+                total,
+                "USD",
+            ));
+        }
+    }
+
+    Ok(quotas)
+}
+
+/// Read a (used, total) pair from the JSON document, tolerant to snake/camel.
+fn read_quota(v: &serde_json::Value, used_key: &str, total_key: &str) -> Option<(f64, f64)> {
+    let used = v
+        .get(used_key)
         .and_then(|x| x.as_f64())
-        .or_else(|| v.get("fiveHourUsed").and_then(|x| x.as_f64()))
-        .unwrap_or(0.0);
-    let five_total = v
-        .get("five_hour_limit")
+        .or_else(|| camel(v, used_key))?;
+    let total = v
+        .get(total_key)
         .and_then(|x| x.as_f64())
-        .or_else(|| v.get("fiveHourLimit").and_then(|x| x.as_f64()))
+        .or_else(|| camel(v, total_key))
         .unwrap_or(0.0);
+    Some((used, total))
+}
 
-    let month_used = v
-        .get("monthly_used")
-        .and_then(|x| x.as_f64())
-        .or_else(|| v.get("monthlyUsed").and_then(|x| x.as_f64()))
-        .unwrap_or(0.0);
-    let month_total = v
-        .get("monthly_limit")
-        .and_then(|x| x.as_f64())
-        .or_else(|| v.get("monthlyLimit").and_then(|x| x.as_f64()))
-        .unwrap_or(0.0);
-
-    let reset = v
-        .get("reset_at")
-        .and_then(|x| x.as_str())
-        .map(|s| format!("Reset: {s}"))
-        .or_else(|| {
-            v.get("resetAt")
-                .and_then(|x| x.as_str())
-                .map(|s| format!("Reset: {s}"))
-        });
-
-    let five = UsageInfo::new("5-Hour Quota", five_used, five_total);
-    let monthly = UsageInfo::new("Monthly Quota", month_used, month_total);
-
-    let five = match &reset {
-        Some(r) => five.with_detail(r.clone()),
-        None => five,
-    };
-
-    Ok(vec![five, monthly])
+fn camel(v: &serde_json::Value, snake: &str) -> Option<f64> {
+    let c: String = snake
+        .split('_')
+        .enumerate()
+        .map(|(i, p)| {
+            if i == 0 {
+                p.to_string()
+            } else {
+                let mut c = p.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    v.get(&c).and_then(|x| x.as_f64())
 }

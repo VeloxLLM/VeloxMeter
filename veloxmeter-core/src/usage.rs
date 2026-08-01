@@ -1,27 +1,59 @@
-//! Core data models: usage info, color level and fetch method.
+//! Core data models: usage quotas, time granularity, fetch/execution modes.
 
 use serde::{Deserialize, Serialize};
 
-/// A single usage metric for a provider (e.g. "5-Hour Quota" or "Included Credit").
+/// Time granularity of a usage quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeGranularity {
+    /// Rolling window of `hours` length (e.g. OpenCode's 5-hour quota).
+    Rolling { hours: u32 },
+    /// Weekly quota.
+    Weekly,
+    /// Monthly quota.
+    Monthly,
+    /// Provider-specific custom granularity (free-form label).
+    Custom(String),
+}
+
+impl TimeGranularity {
+    /// Short human-readable label, e.g. "5h", "Weekly", "Monthly".
+    pub fn label(&self) -> String {
+        match self {
+            TimeGranularity::Rolling { hours } => format!("{hours}h"),
+            TimeGranularity::Weekly => "Weekly".to_string(),
+            TimeGranularity::Monthly => "Monthly".to_string(),
+            TimeGranularity::Custom(s) => s.clone(),
+        }
+    }
+}
+
+/// The smallest unit of usage: a single named quota for a model / period.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageInfo {
-    /// Human-readable name of this metric, e.g. "5-Hour Quota".
+pub struct UsageQuota {
+    /// Quota name, e.g. "GPT-4 Turbo".
     pub name: String,
-    /// Consumed amount, in the provider's own unit (usually USD).
+    /// Time granularity of this quota.
+    pub granularity: TimeGranularity,
+    /// Consumed amount.
     pub used: f64,
-    /// Total allowance, in the same unit as [`used`](Self::used).
+    /// Total allowance.
     pub total: f64,
-    /// Optional extra detail line shown in the UI (reset time, sub-breakdown, ...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// Computed percentage (0.0 - 100.0). Derived from `used`/`total` on construction.
+    /// Unit of measurement, e.g. "USD", "credits", "requests".
+    pub unit: String,
+    /// Computed percentage (0.0 - 100.0). Derived from `used`/`total`.
     #[serde(default)]
     pub percentage: f64,
 }
 
-impl UsageInfo {
-    /// Build a [`UsageInfo`] and compute its percentage automatically.
-    pub fn new(name: impl Into<String>, used: f64, total: f64) -> Self {
+impl UsageQuota {
+    /// Build a quota and compute its percentage automatically.
+    pub fn new(
+        name: impl Into<String>,
+        granularity: TimeGranularity,
+        used: f64,
+        total: f64,
+        unit: impl Into<String>,
+    ) -> Self {
         let percentage = if total > 0.0 {
             (used / total * 100.0).clamp(0.0, 100.0)
         } else {
@@ -29,22 +61,35 @@ impl UsageInfo {
         };
         Self {
             name: name.into(),
+            granularity,
             used,
             total,
-            detail: None,
+            unit: unit.into(),
             percentage,
         }
     }
 
-    /// Builder-style helper to attach a detail line.
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
-        self
-    }
-
-    /// Color level for the progress bar, based on the percentage.
+    /// Color level for the progress bar based on the percentage.
     pub fn color_level(&self) -> ColorLevel {
         ColorLevel::from_percentage(self.percentage)
+    }
+}
+
+/// A provider's full usage snapshot: a set of fine-grained quotas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageInfo {
+    /// Provider identifier, e.g. "opencode_go".
+    pub provider_name: String,
+    /// Fine-grained quota items.
+    pub quotas: Vec<UsageQuota>,
+}
+
+impl UsageInfo {
+    pub fn new(provider_name: impl Into<String>, quotas: Vec<UsageQuota>) -> Self {
+        Self {
+            provider_name: provider_name.into(),
+            quotas,
+        }
     }
 }
 
@@ -119,6 +164,96 @@ impl std::str::FromStr for FetchMethod {
             "cookie" | "cookie_curl" | "curl" => Ok(FetchMethod::CookieCurl),
             "browser" | "headless" => Ok(FetchMethod::Browser),
             other => Err(format!("unknown fetch method: {other}")),
+        }
+    }
+}
+
+/// Where the data-fetching HTTP request actually executes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionMode {
+    /// Run the request directly on this machine.
+    Local,
+    /// Forward the request through a proxy server.
+    Proxy {
+        /// Proxy URL, e.g. "http://127.0.0.1:7890" or "socks5://...".
+        url: String,
+        /// Optional auth type, e.g. "basic".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_type: Option<String>,
+        /// Optional auth value (base64 user:pass for basic).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_value: Option<String>,
+    },
+    /// Run the request on a remote host over SSH (executes curl remotely).
+    Ssh {
+        /// Remote host, e.g. "192.168.1.10".
+        host: String,
+        /// SSH port (default 22).
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        /// SSH user.
+        user: String,
+        /// Auth type: "password" | "pubkey".
+        #[serde(default = "default_ssh_auth")]
+        auth_type: String,
+        /// Password or path to private key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_value: Option<String>,
+    },
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_ssh_auth() -> String {
+    "password".to_string()
+}
+
+impl ExecutionMode {
+    /// All supported execution modes (for listings / UI).
+    pub const ALL: [ExecutionModeKind; 3] = [
+        ExecutionModeKind::Local,
+        ExecutionModeKind::Proxy,
+        ExecutionModeKind::Ssh,
+    ];
+
+    /// Kind identifier without payload, used in API listings.
+    pub fn kind(&self) -> ExecutionModeKind {
+        match self {
+            ExecutionMode::Local => ExecutionModeKind::Local,
+            ExecutionMode::Proxy { .. } => ExecutionModeKind::Proxy,
+            ExecutionMode::Ssh { .. } => ExecutionModeKind::Ssh,
+        }
+    }
+}
+
+/// Lightweight identifier for an [`ExecutionMode`] (payload-free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionModeKind {
+    Local,
+    Proxy,
+    Ssh,
+}
+
+impl ExecutionModeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExecutionModeKind::Local => "local",
+            ExecutionModeKind::Proxy => "proxy",
+            ExecutionModeKind::Ssh => "ssh",
+        }
+    }
+}
+
+impl std::str::FromStr for ExecutionModeKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "local" => Ok(ExecutionModeKind::Local),
+            "proxy" => Ok(ExecutionModeKind::Proxy),
+            "ssh" => Ok(ExecutionModeKind::Ssh),
+            other => Err(format!("unknown execution mode: {other}")),
         }
     }
 }

@@ -18,6 +18,10 @@ pub enum ProviderError {
     ParseError(String),
     /// Browser automation failed or is unavailable.
     BrowserError(String),
+    /// Proxy execution mode failed.
+    ProxyError(String),
+    /// SSH execution mode failed.
+    SshError(String),
 }
 
 impl fmt::Display for ProviderError {
@@ -28,6 +32,8 @@ impl fmt::Display for ProviderError {
             ProviderError::NetworkError(s) => write!(f, "network error: {s}"),
             ProviderError::ParseError(s) => write!(f, "parse error: {s}"),
             ProviderError::BrowserError(s) => write!(f, "browser error: {s}"),
+            ProviderError::ProxyError(s) => write!(f, "proxy error: {s}"),
+            ProviderError::SshError(s) => write!(f, "ssh error: {s}"),
         }
     }
 }

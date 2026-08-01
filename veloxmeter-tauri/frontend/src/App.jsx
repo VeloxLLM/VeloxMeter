@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback } from "react";
-import { fetchAllUsage } from "./api.js";
+import { fetchAllUsage, refreshNow } from "./api.js";
 import ProviderCard from "./ProviderCard.jsx";
+import SettingsModal from "./SettingsModal.jsx";
 
 const REFRESH_MS = 30_000;
 
@@ -9,6 +10,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -29,6 +31,18 @@ export default function App() {
     return () => clearInterval(id);
   }, [refresh]);
 
+  const handleRefreshNow = async () => {
+    setLoading(true);
+    try {
+      await refreshNow();
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="app">
       <header className="app-header">
@@ -38,12 +52,13 @@ export default function App() {
         </div>
         <div className="status">
           {lastUpdated && (
-            <span className="updated">
-              更新于 {lastUpdated.toLocaleTimeString()}
-            </span>
+            <span className="updated">更新于 {lastUpdated.toLocaleTimeString()}</span>
           )}
-          <button className="refresh-btn" onClick={refresh} disabled={loading}>
-            {loading ? "刷新中…" : "刷新"}
+          <button className="refresh-btn" onClick={handleRefreshNow} disabled={loading}>
+            {loading ? "刷新中…" : "立即刷新"}
+          </button>
+          <button className="ghost-btn" onClick={() => setSettingsOpen(true)}>
+            设置
           </button>
         </div>
       </header>
@@ -64,6 +79,10 @@ export default function App() {
       <footer className="app-footer">
         VeloxMeter · VeloxLLM 生态 · 数据完全本地获取
       </footer>
+
+      {settingsOpen && (
+        <SettingsModal onClose={() => setSettingsOpen(false)} onSaved={refresh} />
+      )}
     </div>
   );
 }

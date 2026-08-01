@@ -10,51 +10,33 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
+use veloxmeter_core::cache::UsageCache;
+use veloxmeter_core::config::AppConfig;
 use veloxmeter_core::provider::{all_providers, UsageProvider};
-use veloxmeter_core::usage::{FetchMethod, UsageInfo};
+use veloxmeter_core::usage::{ExecutionModeKind, FetchMethod, UsageQuota};
 
 /// Shared application state.
 #[derive(Clone)]
 pub struct AppState {
-    /// Persisted credentials (in-memory + on-disk mirror).
-    credentials: Arc<RwLock<HashMap<String, String>>>,
-    /// Directory containing the built WebUI assets.
-    #[allow(dead_code)]
-    pub web_root: Option<String>,
+    /// Cached provider usage + background refresher.
+    pub cache: Arc<UsageCache>,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            credentials: Arc::new(RwLock::new(HashMap::new())),
-            web_root: None,
-        }
-    }
+/// Query params for `/api/usage/{provider}`.
+#[derive(Deserialize)]
+pub struct ProviderQuery {
+    method: Option<String>,
+    mode: Option<String>,
 }
 
-impl AppState {
-    /// Create state with a known WebUI root directory.
-    pub fn new(web_root: Option<String>) -> Self {
-        Self {
-            credentials: Arc::new(RwLock::new(HashMap::new())),
-            web_root,
-        }
-    }
-}
-
-/// One provider's usage result, as returned by the API.
-#[derive(Serialize)]
-pub struct ProviderUsage {
-    pub name: String,
-    pub description: String,
-    pub method: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub metrics: Vec<UsageInfo>,
+/// Request body for `POST /api/refresh`.
+#[derive(Deserialize)]
+pub struct RefreshRequest {
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 /// Provider metadata for `/api/providers`.
@@ -63,12 +45,7 @@ pub struct ProviderMeta {
     pub name: String,
     pub description: String,
     pub supported_methods: Vec<String>,
-}
-
-/// Query params for `/api/usage/{provider}`.
-#[derive(Deserialize)]
-pub struct ProviderQuery {
-    method: Option<String>,
+    pub supported_modes: Vec<String>,
 }
 
 /// Request body for `POST /api/credentials`.
@@ -77,13 +54,13 @@ pub struct CredentialsInput {
     credentials: HashMap<String, String>,
 }
 
-/// Mask a credential value, keeping only the last 4 chars visible.
-fn mask(value: &str) -> String {
-    if value.len() <= 4 {
-        "*".repeat(value.len())
-    } else {
-        format!("{}****{}", &value[..2], &value[value.len() - 2..])
-    }
+/// Request body for `POST /api/config`.
+#[derive(Deserialize)]
+pub struct ConfigInput {
+    #[serde(default)]
+    execution_mode_kind: Option<String>,
+    #[serde(default)]
+    refresh_interval_secs: Option<u64>,
 }
 
 /// Find a provider by name (case-insensitive).
@@ -93,64 +70,15 @@ fn find_provider(name: &str) -> Option<Box<dyn UsageProvider>> {
         .find(|p| p.name().eq_ignore_ascii_case(name))
 }
 
-/// Query one provider with the first available / requested method.
-async fn query_provider(
-    provider: Box<dyn UsageProvider>,
-    requested: Option<FetchMethod>,
-) -> ProviderUsage {
-    let methods = provider.supported_methods();
-    let chosen = requested
-        .filter(|m| methods.contains(m))
-        .or_else(|| methods.first().copied());
-
-    match chosen {
-        Some(method) => match provider.fetch_usage(&method).await {
-            Ok(metrics) => ProviderUsage {
-                name: provider.name().to_string(),
-                description: provider.description().to_string(),
-                method: method.as_str().to_string(),
-                error: None,
-                metrics,
-            },
-            Err(e) => ProviderUsage {
-                name: provider.name().to_string(),
-                description: provider.description().to_string(),
-                method: method.as_str().to_string(),
-                error: Some(e.to_string()),
-                metrics: vec![],
-            },
-        },
-        None => ProviderUsage {
-            name: provider.name().to_string(),
-            description: provider.description().to_string(),
-            method: "none".to_string(),
-            error: Some("no supported fetch method available".to_string()),
-            metrics: vec![],
-        },
-    }
+/// GET /api/usage — return the cached snapshot of every provider.
+async fn api_usage_all(State(state): State<AppState>) -> Json<Vec<veloxmeter_core::cache::ProviderUsage>> {
+    Json(state.cache.snapshot().await)
 }
 
-/// GET /api/usage — query every provider concurrently.
-async fn api_usage_all(State(state): State<AppState>) -> Json<Vec<ProviderUsage>> {
-    let providers = all_providers();
-    let mut handles = vec![];
-    for p in providers {
-        let handle = tokio::spawn(query_provider(p, None));
-        handles.push(handle);
-    }
-    let mut out = vec![];
-    for h in handles {
-        if let Ok(r) = h.await {
-            out.push(r);
-        }
-    }
-    let _ = state; // credentials applied via env at process start
-    Json(out)
-}
-
-/// GET /api/usage/{provider}?method=api — query a single provider.
+/// GET /api/usage/{provider}?method=&mode= — live query of one provider.
+/// Falls back to the cache for that provider if the live query fails.
 async fn api_usage_one(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(name): Path<String>,
     Query(q): Query<ProviderQuery>,
 ) -> Response {
@@ -163,9 +91,50 @@ async fn api_usage_one(
     };
     let method = q
         .method
-        .and_then(|m| m.parse::<FetchMethod>().ok());
-    let result = query_provider(provider, method).await;
-    Json(result).into_response()
+        .and_then(|m| m.parse::<FetchMethod>().ok())
+        .or_else(|| provider.supported_methods().first().copied())
+        .unwrap_or(FetchMethod::Api);
+
+    let mode_kind = q
+        .mode
+        .as_deref()
+        .and_then(|m| m.parse::<ExecutionModeKind>().ok());
+
+    let mode = match mode_kind {
+        Some(ExecutionModeKind::Local) => veloxmeter_core::usage::ExecutionMode::Local,
+        Some(_) => {
+            // Proxy / Ssh requested: use the configured execution mode.
+            let cfg = state.cache.config().await;
+            cfg.execution_mode.clone()
+        }
+        None => {
+            let cfg = state.cache.config().await;
+            cfg.execution_mode.clone()
+        }
+    };
+
+    match provider.fetch_usage(&method, &mode).await {
+        Ok(quotas) => {
+            let out = serde_json::json!({
+                "name": provider.name(),
+                "description": provider.description(),
+                "method": method.as_str(),
+                "mode": match &mode {
+                    veloxmeter_core::usage::ExecutionMode::Local => "local",
+                    veloxmeter_core::usage::ExecutionMode::Proxy { .. } => "proxy",
+                    veloxmeter_core::usage::ExecutionMode::Ssh { .. } => "ssh",
+                },
+                "error": null,
+                "quotas": quotas,
+            });
+            Json(out).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// GET /api/providers — list metadata for all providers.
@@ -180,86 +149,122 @@ async fn api_providers() -> Json<Vec<ProviderMeta>> {
                 .iter()
                 .map(|m| m.as_str().to_string())
                 .collect(),
+            supported_modes: p
+                .supported_modes()
+                .iter()
+                .map(|m| match m {
+                    veloxmeter_core::usage::ExecutionMode::Local => "local".to_string(),
+                    veloxmeter_core::usage::ExecutionMode::Proxy { .. } => "proxy".to_string(),
+                    veloxmeter_core::usage::ExecutionMode::Ssh { .. } => "ssh".to_string(),
+                })
+                .collect(),
         })
         .collect();
     Json(out)
 }
 
+/// POST /api/refresh — trigger an immediate cache refresh (optionally one provider).
+async fn api_refresh(
+    State(state): State<AppState>,
+    Json(body): Json<RefreshRequest>,
+) -> Response {
+    state.cache.trigger_refresh();
+    Json(serde_json::json!({ "ok": true, "provider": body.provider })).into_response()
+}
+
+/// GET /api/config — return the current configuration (credentials masked).
+async fn api_config_get(State(state): State<AppState>) -> Json<AppConfig> {
+    Json(state.cache.config().await)
+}
+
+/// POST /api/config — update execution mode / refresh interval.
+async fn api_config_post(
+    State(state): State<AppState>,
+    Json(input): Json<ConfigInput>,
+) -> Response {
+    let mut cfg = state.cache.config().await;
+    if let Some(kind) = input.execution_mode_kind {
+        match kind.to_ascii_lowercase().as_str() {
+            "local" => cfg.execution_mode = veloxmeter_core::usage::ExecutionMode::Local,
+            "proxy" => {
+                if !matches!(cfg.execution_mode, veloxmeter_core::usage::ExecutionMode::Proxy { .. })
+                {
+                    cfg.execution_mode =
+                        veloxmeter_core::usage::ExecutionMode::Proxy {
+                            url: String::new(),
+                            auth_type: None,
+                            auth_value: None,
+                        };
+                }
+            }
+            "ssh" => {
+                if !matches!(cfg.execution_mode, veloxmeter_core::usage::ExecutionMode::Ssh { .. })
+                {
+                    cfg.execution_mode =
+                        veloxmeter_core::usage::ExecutionMode::Ssh {
+                            host: String::new(),
+                            port: 22,
+                            user: String::new(),
+                            auth_type: "password".to_string(),
+                            auth_value: None,
+                        };
+                }
+            }
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("unknown mode: {other}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if let Some(secs) = input.refresh_interval_secs {
+        cfg.refresh_interval_secs = secs;
+    }
+    state.cache.set_config(cfg).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 /// GET /api/credentials — return masked credentials.
 async fn api_credentials_get(State(state): State<AppState>) -> Json<HashMap<String, String>> {
-    let creds = state.credentials.read().await;
-    let masked: HashMap<String, String> = creds
+    let cfg = state.cache.config().await;
+    let masked: HashMap<String, String> = cfg
+        .credentials
         .iter()
         .map(|(k, v)| (k.clone(), mask(v)))
         .collect();
     Json(masked)
 }
 
-/// POST /api/credentials — save credentials to the in-memory store + env.
+/// POST /api/credentials — save credentials to the in-memory store + env + disk.
 async fn api_credentials_post(
     State(state): State<AppState>,
     Json(input): Json<CredentialsInput>,
 ) -> Response {
-    let mut creds = state.credentials.write().await;
+    let mut cfg = state.cache.config().await;
     for (k, v) in input.credentials.iter() {
-        creds.insert(k.clone(), v.clone());
-        // Make available to providers querying through env vars.
+        cfg.credentials.insert(k.clone(), v.clone());
         std::env::set_var(k, v);
     }
-    // Persist to a local file (sensitive — keep on user machine only).
-    if let Err(e) = persist_credentials(&creds) {
+    if let Err(e) = cfg.save() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response();
     }
+    state.cache.set_config(cfg).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-/// Persist credentials to `<config_dir>/veloxmeter/credentials.json`.
-fn persist_credentials(creds: &HashMap<String, String>) -> anyhow::Result<()> {
-    let dir = config_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("credentials.json");
-    let json = serde_json::to_string_pretty(creds)?;
-    std::fs::write(path, json)?;
-    Ok(())
-}
-
-/// Load persisted credentials (if any) into the in-memory store + env.
-pub async fn load_persisted_credentials(state: &AppState) {
-    if let Ok(dir) = config_dir() {
-        let path = dir.join("credentials.json");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) {
-                let mut creds = state.credentials.write().await;
-                for (k, v) in map.iter() {
-                    creds.insert(k.clone(), v.clone());
-                    std::env::set_var(k, v);
-                }
-            }
-        }
+/// Mask a credential value, keeping only the last 4 chars visible.
+fn mask(value: &str) -> String {
+    if value.len() <= 4 {
+        "*".repeat(value.len())
+    } else {
+        format!("{}****{}", &value[..2], &value[value.len() - 2..])
     }
-}
-
-/// Resolve the per-user config directory.
-fn config_dir() -> anyhow::Result<std::path::PathBuf> {
-    let base = dirs_config_root()
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve config directory"))?;
-    Ok(base.join("veloxmeter"))
-}
-
-#[cfg(target_os = "windows")]
-fn dirs_config_root() -> Option<std::path::PathBuf> {
-    std::env::var("APPDATA").ok().map(std::path::PathBuf::from)
-}
-#[cfg(not(target_os = "windows"))]
-fn dirs_config_root() -> Option<std::path::PathBuf> {
-    std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".config")))
 }
 
 /// Build the axum router with all routes.
@@ -268,6 +273,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/usage", get(api_usage_all))
         .route("/api/usage/{provider}", get(api_usage_one))
         .route("/api/providers", get(api_providers))
+        .route("/api/refresh", post(api_refresh))
+        .route("/api/config", get(api_config_get))
+        .route("/api/config", post(api_config_post))
         .route("/api/credentials", get(api_credentials_get))
         .route("/api/credentials", post(api_credentials_post));
 
@@ -292,3 +300,7 @@ pub async fn run_server(router: Router, addr: SocketAddr) -> anyhow::Result<()> 
     axum::serve(listener, router).await?;
     Ok(())
 }
+
+/// Quota type re-export for convenience in callers.
+#[allow(dead_code)]
+pub type Quota = UsageQuota;

@@ -1,9 +1,11 @@
 // VeloxMeter Tauri entry point.
 //
 // Startup sequence (per spec):
-//   1. Start the axum HTTP server on a random localhost port.
-//   2. Open the Tauri window; its webview loads http://localhost:{PORT}.
-//   3. Show a system tray icon (show window / open browser / quit).
+//   1. Load persisted config (credentials + execution mode + refresh interval).
+//   2. Start the axum HTTP server on a random localhost port, backed by a
+//      UsageCache that auto-refreshes in the background.
+//   3. Open the Tauri window; its webview loads http://localhost:{PORT}.
+//   4. Show a system tray icon (show window / refresh now / open browser / quit).
 //
 // No Tauri `invoke` commands are registered — the frontend talks to the
 // backend exclusively over the local HTTP API.
@@ -12,24 +14,31 @@
 
 mod server;
 
-use server::{AppState, bind_free_addr, load_persisted_credentials, router_with_static, run_server};
+use server::{AppState, bind_free_addr, router_with_static, run_server};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager,
 };
+use veloxmeter_core::cache::UsageCache;
+use veloxmeter_core::config::AppConfig;
 
 #[tokio::main]
 async fn main() {
-    // Resolve the WebUI build output path (relative to the executable / project).
+    // Load config; credentials are applied to the environment.
+    let mut config = AppConfig::load();
+    config.apply_to_env();
+    maybe_apply_env_mode(&mut config);
+
+    let cache: std::sync::Arc<UsageCache> = UsageCache::new(config);
+    // Initial synchronous refresh so the first paint has data.
+    cache.refresh_all().await;
+
     let web_root = resolve_web_root();
+    let state = AppState {
+        cache: cache.clone(),
+    };
 
-    let state = AppState::new(web_root.clone());
-
-    // Load persisted credentials into env + in-memory store before serving.
-    load_persisted_credentials(&state).await;
-
-    // Bind a free port, then build the router.
     let addr = match bind_free_addr().await {
         Ok(a) => a,
         Err(e) => {
@@ -45,7 +54,6 @@ async fn main() {
         None => server::build_router(state.clone()),
     };
 
-    // Spawn the axum server on a background task.
     tokio::spawn(async move {
         if let Err(e) = run_server(router, addr).await {
             eprintln!("HTTP server error: {e}");
@@ -56,37 +64,31 @@ async fn main() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            // The window's URL is configured via `devUrl`/`frontendDist` in
-            // tauri.conf.json, which already points the webview at the local
-            // server. Just confirm the window exists.
             if app.get_webview_window("main").is_none() {
                 eprintln!("main window not found");
             }
 
-            // Build the system tray with a context menu.
             let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+            let refresh = MenuItem::with_id(app, "refresh", "立即刷新", true, None::<&str>)?;
             let open_browser =
                 MenuItem::with_id(app, "open_browser", "打开浏览器", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &open_browser, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &refresh, &open_browser, &quit])?;
 
             let _tray = TrayIconBuilder::with_id("veloxmeter-tray")
                 .tooltip("VeloxMeter")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                    "show" => show_window(app),
+                    "refresh" => {
+                        cache.trigger_refresh();
+                        show_window(app);
                     }
                     "open_browser" => {
                         let _ = open::that(&url);
                     }
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -96,10 +98,7 @@ async fn main() {
                         ..
                     } = event
                     {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        show_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -108,6 +107,44 @@ async fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Show + focus the main window if present.
+fn show_window(app: &impl Manager<tauri::Wry>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Override the config execution mode from the `VELOMETER_EXECUTION_MODE`
+/// environment variable (e.g. "proxy" / "ssh"), for quick local testing.
+fn maybe_apply_env_mode(config: &mut AppConfig) {
+    if let Ok(mode) = std::env::var("VELOMETER_EXECUTION_MODE") {
+        match mode.to_ascii_lowercase().as_str() {
+            "local" => config.execution_mode = veloxmeter_core::usage::ExecutionMode::Local,
+            "proxy" => {
+                config.execution_mode = veloxmeter_core::usage::ExecutionMode::Proxy {
+                    url: std::env::var("VELOMETER_PROXY_URL").unwrap_or_default(),
+                    auth_type: None,
+                    auth_value: None,
+                };
+            }
+            "ssh" => {
+                config.execution_mode = veloxmeter_core::usage::ExecutionMode::Ssh {
+                    host: std::env::var("VELOMETER_SSH_HOST").unwrap_or_default(),
+                    port: std::env::var("VELOMETER_SSH_PORT")
+                        .ok()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(22),
+                    user: std::env::var("VELOMETER_SSH_USER").unwrap_or_default(),
+                    auth_type: "password".to_string(),
+                    auth_value: std::env::var("VELOMETER_SSH_PASSWORD").ok(),
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Resolve the WebUI build directory: `dist/` next to the executable or in the
@@ -124,7 +161,7 @@ fn resolve_web_root() -> Option<String> {
 }
 
 // `open` crate is a convenient cross-platform opener; re-declare a tiny helper
-// to avoid an extra dependency. Windows uses `cmd /C start`, etc.
+// to avoid an extra dependency.
 mod open {
     pub fn that(url: &str) -> std::io::Result<()> {
         #[cfg(target_os = "windows")]

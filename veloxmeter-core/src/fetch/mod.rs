@@ -1,72 +1,61 @@
 //! Fetch strategy helpers shared by all providers.
 //!
 //! Each function implements one of the [`FetchMethod`](crate::usage::FetchMethod)
-//! strategies. Providers build on top of these to actually parse the responses.
-
-use std::collections::HashMap;
+//! strategies on top of the [`executor`] module, which decides *where* the
+//! request physically runs (Local / Proxy / Ssh).
 
 use crate::error::{ProviderError, Result};
+use crate::executor::{execute, FetchConfig};
+use crate::usage::ExecutionMode;
 
 /// Perform a REST API call with a bearer/`Authorization` header.
 ///
-/// `auth_header` is the full header value, e.g. `Bearer <token>` or `Key <key>`.
-pub async fn fetch_via_api(
+/// The executor uses a blocking client, so this function is synchronous;
+/// callers should wrap it with `tokio::task::spawn_blocking` in async contexts.
+pub fn fetch_via_api(
     url: &str,
     auth_header: &str,
     extra_headers: &[(&str, &str)],
+    mode: &ExecutionMode,
 ) -> Result<String> {
-    let client = reqwest::Client::new();
-    let mut req = client
-        .get(url)
-        .header(reqwest::header::AUTHORIZATION, auth_header)
-        .header(reqwest::header::USER_AGENT, "VeloxMeter/0.1");
-    for (k, v) in extra_headers {
-        req = req.header(*k, *v);
-    }
-    let resp = req.send().await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        return Err(ProviderError::ApiError(format!(
-            "GET {url} -> {status}: {body}"
-        )));
-    }
-    Ok(body)
+    let headers = extra_headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let cfg = FetchConfig {
+        url: url.to_string(),
+        auth_header: Some(auth_header.to_string()),
+        cookie: None,
+        extra_headers: headers,
+        body: None,
+    };
+    execute(mode, &cfg)
 }
 
 /// Perform an HTTP request carrying cookies, scraping the usage page.
-///
-/// `cookie` is the raw `Cookie` header value; `url` is the target page.
-pub async fn fetch_via_cookie_curl(url: &str, cookie: &str) -> Result<String> {
+pub fn fetch_via_cookie_curl(url: &str, cookie: &str, mode: &ExecutionMode) -> Result<String> {
     if cookie.trim().is_empty() {
         return Err(ProviderError::MissingCredentials(
             "cookie is empty".to_string(),
         ));
     }
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(url)
-        .header(reqwest::header::COOKIE, cookie)
-        .header(reqwest::header::USER_AGENT, "VeloxMeter/0.1")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        return Err(ProviderError::ApiError(format!(
-            "GET {url} -> {status}: {body}"
-        )));
-    }
-    Ok(body)
+    let cfg = FetchConfig {
+        url: url.to_string(),
+        auth_header: None,
+        cookie: Some(cookie.to_string()),
+        extra_headers: vec![],
+        body: None,
+    };
+    execute(mode, &cfg)
 }
 
 /// Browser automation strategy.
 ///
 /// A full headless browser integration is out of scope for the current build;
 /// this helper opens the system browser and reports that the user must copy
-/// the data, or—when a driver/automation tool is configured—would extract it.
-/// It is provided so the `Browser` fetch method exists end-to-end and can be
-/// upgraded later without touching the provider trait.
+/// the data, or — when a driver/automation tool is configured — would extract
+/// it. It is provided so the `Browser` fetch method exists end-to-end and can
+/// be upgraded later without touching the provider trait.
 pub async fn fetch_via_browser(url: &str) -> Result<String> {
     #[cfg(target_os = "windows")]
     let opener = "cmd";
@@ -112,12 +101,4 @@ pub fn require_env(key: &str) -> Result<String> {
             "environment variable `{key}` is not set"
         ))),
     }
-}
-
-/// Minimal JSON value extractor: pull `key` out of a flat object map.
-///
-/// Used by providers when the API returns a small JSON document and we only
-/// need a couple of numeric fields without a full serde struct.
-pub fn extract_json_number(map: &HashMap<String, serde_json::Value>, key: &str) -> Option<f64> {
-    map.get(key).and_then(|v| v.as_f64())
 }

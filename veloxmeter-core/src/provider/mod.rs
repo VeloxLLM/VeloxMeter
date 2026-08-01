@@ -1,7 +1,7 @@
 //! Provider abstraction layer.
 //!
-//! A [`UsageProvider`] knows how to fetch usage data for one AI service,
-//! optionally through several [`FetchMethod`] strategies.
+//! A [`UsageProvider`] knows how to fetch fine-grained usage data for one AI
+//! service, through a [`FetchMethod`] and an [`ExecutionMode`].
 
 pub mod opencode;
 pub mod zed;
@@ -9,7 +9,7 @@ pub mod zed;
 use async_trait::async_trait;
 
 use crate::error::ProviderError;
-use crate::usage::{FetchMethod, UsageInfo};
+use crate::usage::{ExecutionMode, FetchMethod, UsageQuota};
 
 /// A provider for a single AI coding tool / LLM service.
 #[async_trait]
@@ -23,8 +23,17 @@ pub trait UsageProvider: Send + Sync {
     /// Which fetch strategies this provider can use (in preference order).
     fn supported_methods(&self) -> Vec<FetchMethod>;
 
-    /// Fetch the current usage metrics using the given method.
-    async fn fetch_usage(&self, method: &FetchMethod) -> Result<Vec<UsageInfo>, ProviderError>;
+    /// Which execution modes this provider supports.
+    fn supported_modes(&self) -> Vec<ExecutionMode> {
+        vec![ExecutionMode::Local]
+    }
+
+    /// Fetch the current fine-grained quotas using the given method + mode.
+    async fn fetch_usage(
+        &self,
+        method: &FetchMethod,
+        mode: &ExecutionMode,
+    ) -> Result<Vec<UsageQuota>, ProviderError>;
 }
 
 /// Convenience alias for a boxed provider.
