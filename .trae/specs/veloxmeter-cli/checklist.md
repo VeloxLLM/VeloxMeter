@@ -1,0 +1,24 @@
+# Checklist
+
+- [ ] 1. `cargo build` 编译无误，两个 crate 均无 warning
+- [ ] 2. `UsageProvider` trait 定义正确，包含 `name()`、`description()`、`supported_methods()` 和 `fetch_usage()` 方法
+- [ ] 3. `FetchMethod` 枚举包含 `Api`、`CookieCurl`、`Browser` 三种变体
+- [ ] 4. `UsageInfo` 结构体包含 name、used、total、percentage 字段，`color_level()` 方法逻辑正确
+- [ ] 5. `ProviderError` 错误类型覆盖 `MissingCredentials`、`ApiError`、`NetworkError`、`ParseError`、`BrowserError` 等场景
+- [ ] 6. OpenCode Go Provider 支持 API 方式（`OPENCODE_API_KEY`）和 CookieCurl 方式（`OPENCODE_COOKIE` + `OPENCODE_URL`）
+- [ ] 7. OpenCode Go Provider 在无可用凭证时跳过并提示
+- [ ] 8. OpenCode Go Provider 正确返回 5-Hour 和 Monthly 额度
+- [ ] 9. Zed AI Provider 支持 API 方式（`ZED_TOKEN`）和 CookieCurl 方式（`ZED_COOKIE` + `ZED_URL`）
+- [ ] 10. Zed AI Provider 在无可用凭证时跳过并提示
+- [ ] 11. Zed AI Provider 正确返回 Included Credit 和 Custom Spending Limit
+- [ ] 12. 并发查询使用 `tokio::spawn`，多个 Provider 同时查询
+- [ ] 13. 应用启动时同时启动 HTTP 服务器和 Tauri 桌面窗口
+- [ ] 14. Tauri webview 加载 `http://localhost:{PORT}`（不注册任何 invoke 命令）
+- [ ] 15. `GET /api/usage` 返回所有 Provider 用量的 JSON 数据
+- [ ] 16. `GET /api/providers` 返回 Provider 列表
+- [ ] 17. `POST /api/credentials` 和 `GET /api/credentials` 可保存/读取凭证
+- [ ] 18. 浏览器中访问 `http://localhost:{PORT}` 可正常使用 WebUI
+- [ ] 19. 仪表盘展示所有 Provider 用量卡片，进度条着色正确（<70% 绿，70%-90% 黄，>90% 红）
+- [ ] 20. 刷新按钮可重新查询并更新前端显示
+- [ ] 21. 设置页面可配置各 Provider 的凭证信息
+- [ ] 22. 系统托盘功能正常：显示窗口、打开浏览器、退出
