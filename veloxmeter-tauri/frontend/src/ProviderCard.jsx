@@ -1,68 +1,60 @@
 import React from "react";
-import ProgressBar from "./ProgressBar.jsx";
 
-// Translate the backend ColorLevel enum name to a CSS class.
-function colorClassOf(quota) {
-  if (quota.percentage > 90) return "red";
-  if (quota.percentage >= 70) return "yellow";
-  return "green";
+function resetLabel(seconds) {
+  if (seconds == null) return "";
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const parts = [];
+  if (days) parts.push(`${days} 天`);
+  if (hours) parts.push(`${hours} 小时`);
+  if (!days && minutes) parts.push(`${minutes} 分钟`);
+  return `${parts.join(" ") || "不足 1 分钟"}后重置`;
 }
 
-function granularityLabel(q) {
-  return q.granularity?.label ?? "default";
-}
-
-export default function ProviderCard({ provider }) {
-  const failed = !!provider.error;
-  // Group quotas by time granularity.
-  const groups = {};
-  if (!failed) {
-    for (const q of provider.quotas) {
-      const g = granularityLabel(q);
-      (groups[g] ||= []).push(q);
-    }
-  }
+export default function ProviderCard({ provider, onEdit }) {
+  const failed = Boolean(provider.error) && provider.quotas.length === 0;
+  const providerLabel = provider.name === "chatgpt" ? "ChatGPT" : "OpenCode";
+  const methodLabel = provider.name === "chatgpt"
+    ? (provider.mode === "proxy" ? "API · SOCKS5" : "API")
+    : "Cookie";
 
   return (
-    <section className={`card ${failed ? "card-failed" : ""}`}>
+    <section className={`card compact-card ${failed ? "card-failed" : ""} ${provider.warning ? "card-warning" : ""}`}>
       <div className="card-head">
-        <h2>{provider.name}</h2>
-        <span className="card-desc">{provider.description}</span>
+        <div>
+          <h2>{provider.alias}</h2>
+          <span className="card-desc">{providerLabel}</span>
+        </div>
+        <div className="card-head-actions">
+          <span className={provider.warning ? "warning-text" : "method-text"}>
+            {provider.warning ? `余额预警 · ${provider.warning_percent}%` : methodLabel}
+          </span>
+          <button className="card-edit-btn" type="button" onClick={onEdit}>
+            编辑
+          </button>
+        </div>
       </div>
 
-      {failed ? (
-        <div className="card-error">⚠ {provider.error}</div>
-      ) : (
-        <div className="metrics">
-          {Object.entries(groups).map(([g, items]) => (
-            <div key={g} className="quota-group">
-              <div className="group-title">{g}</div>
-              {items.map((q, i) => {
-                const color = colorClassOf(q);
-                return (
-                  <div className="quota" key={i}>
-                    <div className="quota-name">{q.name}</div>
-                    <ProgressBar percent={q.percentage} color={color} />
-                    <div className="vals">
-                      <span className="used">{q.used.toFixed(2)}</span>
-                      <span className="sep"> / </span>
-                      <span className="total">
-                        {q.total.toFixed(2)} {q.unit}
-                      </span>
-                      <span className="pct">{q.percentage.toFixed(1)}%</span>
-                    </div>
-                  </div>
-                );
-              })}
+      {!failed && (
+        <div className="usage-list">
+          {provider.quotas.map((quota, index) => {
+            const warning = quota.total > 0 && 100 - quota.percentage <= provider.warning_percent;
+            return (
+            <div className={`usage-row ${warning ? "usage-row-warning" : ""}`} key={`${quota.name}-${index}`}>
+              <span className="usage-name">{quota.name}</span>
+              <strong className="usage-value">
+                {quota.total > 0 ? `${quota.percentage.toFixed(0)}%` : `$${quota.used.toFixed(2)}`}
+              </strong>
+              <span className="usage-reset">{resetLabel(quota.reset_in_secs)}</span>
             </div>
-          ))}
+          );
+          })}
         </div>
       )}
 
-      <div className="card-foot">
-        <span className="tag">方式：{provider.method}</span>
-        <span className="tag">模式：{provider.mode}</span>
-      </div>
+      {provider.error && <div className="card-error">{provider.error}</div>}
+      {provider.stale && <div className="stale-note">当前显示上次成功获取的数据</div>}
     </section>
   );
 }

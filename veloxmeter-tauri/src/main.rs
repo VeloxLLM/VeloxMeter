@@ -14,11 +14,11 @@
 
 mod server;
 
-use server::{AppState, bind_free_addr, router_with_static, run_server};
+use server::{bind_listener, build_router, run_server, AppState};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager,
+    Manager, WindowEvent,
 };
 use veloxmeter_core::cache::UsageCache;
 use veloxmeter_core::config::AppConfig;
@@ -31,31 +31,28 @@ async fn main() {
     maybe_apply_env_mode(&mut config);
 
     let cache: std::sync::Arc<UsageCache> = UsageCache::new(config);
-    // Initial synchronous refresh so the first paint has data.
-    cache.refresh_all().await;
 
-    let web_root = resolve_web_root();
     let state = AppState {
         cache: cache.clone(),
     };
 
-    let addr = match bind_free_addr().await {
-        Ok(a) => a,
+    let listener = match bind_listener().await {
+        Ok(listener) => listener,
         Err(e) => {
             eprintln!("failed to bind HTTP server: {e}");
             std::process::exit(1);
         }
     };
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has an address");
     let port = addr.port();
     let url = format!("http://localhost:{port}");
 
-    let router = match web_root {
-        Some(root) => router_with_static(state.clone(), root),
-        None => server::build_router(state.clone()),
-    };
+    let router = build_router(state.clone());
 
     tokio::spawn(async move {
-        if let Err(e) = run_server(router, addr).await {
+        if let Err(e) = run_server(router, listener).await {
             eprintln!("HTTP server error: {e}");
         }
     });
@@ -63,8 +60,23 @@ async fn main() {
     println!("VeloxMeter HTTP server listening on {url}");
 
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
-            if app.get_webview_window("main").is_none() {
+            let window_icon =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+            if let Some(w) = app.get_webview_window("main") {
+                w.set_icon(window_icon)?;
+                // Point the webview at the local HTTP server (which serves both
+                // the API and the static WebUI). The config's `frontendDist` is
+                // only used as a fallback; we always load over HTTP so the
+                // frontend can reach `/api/*` on the same origin.
+                let _ = w.navigate(url.parse().expect("valid url"));
+            } else {
                 eprintln!("main window not found");
             }
 
@@ -74,8 +86,11 @@ async fn main() {
                 MenuItem::with_id(app, "open_browser", "打开浏览器", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &refresh, &open_browser, &quit])?;
+            let tray_icon =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
 
             let _tray = TrayIconBuilder::with_id("veloxmeter-tray")
+                .icon(tray_icon)
                 .tooltip("VeloxMeter")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -147,29 +162,25 @@ fn maybe_apply_env_mode(config: &mut AppConfig) {
     }
 }
 
-/// Resolve the WebUI build directory: `dist/` next to the executable or in the
-/// project root (for `cargo run`).
-fn resolve_web_root() -> Option<String> {
-    let candidates = [
-        "dist".to_string(),
-        "../veloxmeter-tauri/dist".to_string(),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/dist").to_string(),
-    ];
-    candidates
-        .into_iter()
-        .find(|p| std::path::Path::new(p).join("index.html").exists())
-}
-
 // `open` crate is a convenient cross-platform opener; re-declare a tiny helper
 // to avoid an extra dependency.
 mod open {
     pub fn that(url: &str) -> std::io::Result<()> {
         #[cfg(target_os = "windows")]
-        return std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn().map(|_| ());
+        return std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ());
         #[cfg(target_os = "macos")]
-        return std::process::Command::new("open").arg(url).spawn().map(|_| ());
+        return std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ());
         #[cfg(target_os = "linux")]
-        return std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ());
+        return std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ());
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = url;

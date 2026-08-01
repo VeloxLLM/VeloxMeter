@@ -43,6 +43,9 @@ pub struct UsageQuota {
     /// Computed percentage (0.0 - 100.0). Derived from `used`/`total`.
     #[serde(default)]
     pub percentage: f64,
+    /// Seconds until this quota window resets, when exposed by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_in_secs: Option<u64>,
 }
 
 impl UsageQuota {
@@ -66,7 +69,14 @@ impl UsageQuota {
             total,
             unit: unit.into(),
             percentage,
+            reset_in_secs: None,
         }
+    }
+
+    /// Attach a provider-reported reset countdown.
+    pub fn with_reset_in_secs(mut self, seconds: Option<u64>) -> Self {
+        self.reset_in_secs = seconds;
+        self
     }
 
     /// Color level for the progress bar based on the percentage.
@@ -127,9 +137,11 @@ impl ColorLevel {
 }
 
 /// Strategy used to retrieve usage data from a provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FetchMethod {
     /// Direct REST API call using a key / token.
+    #[default]
     Api,
     /// HTTP request with cookies, scraping the usage page.
     CookieCurl,
@@ -255,5 +267,34 @@ impl std::str::FromStr for ExecutionModeKind {
             "ssh" => Ok(ExecutionModeKind::Ssh),
             other => Err(format!("unknown execution mode: {other}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_percentage_is_computed_and_clamped() {
+        assert_eq!(
+            UsageQuota::new("quota", TimeGranularity::Monthly, 25.0, 100.0, "USD").percentage,
+            25.0
+        );
+        assert_eq!(
+            UsageQuota::new("quota", TimeGranularity::Monthly, 150.0, 100.0, "USD").percentage,
+            100.0
+        );
+        assert_eq!(
+            UsageQuota::new("quota", TimeGranularity::Monthly, 1.0, 0.0, "USD").percentage,
+            0.0
+        );
+    }
+
+    #[test]
+    fn color_boundaries_match_the_dashboard_contract() {
+        assert_eq!(ColorLevel::from_percentage(69.9), ColorLevel::Green);
+        assert_eq!(ColorLevel::from_percentage(70.0), ColorLevel::Yellow);
+        assert_eq!(ColorLevel::from_percentage(90.0), ColorLevel::Yellow);
+        assert_eq!(ColorLevel::from_percentage(90.1), ColorLevel::Red);
     }
 }

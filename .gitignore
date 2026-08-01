@@ -22,12 +22,12 @@ veloxmeter-tauri/gen/
 .env
 .env.*
 *.env
+*.har
 
 # Frontend (Node)
 node_modules/
 veloxmeter-tauri/frontend/node_modules/
 veloxmeter-tauri/frontend/dist/
 
-# Keep the static WebUI fallback served by axum
-!veloxmeter-tauri/dist/
-!veloxmeter-tauri/dist/index.html
+# The built WebUI and package lock are intentionally tracked so a clean
+# checkout can run without first resolving a different dependency graph.

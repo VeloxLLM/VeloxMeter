@@ -2,7 +2,7 @@
 //!
 //! Provides the data models ([`usage`]), the [`provider::UsageProvider`]
 //! abstraction, the three fetch strategies ([`fetch`]), the execution modes
-//! ([`executor`]) and the built-in providers (OpenCode Go, Zed AI).
+//! ([`executor`]) and the built-in providers (OpenCode Go, OpenCode Zen).
 
 pub mod cache;
 pub mod config;

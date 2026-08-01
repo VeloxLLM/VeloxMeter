@@ -1,38 +1,52 @@
 // Thin wrapper around the local VeloxMeter HTTP API.
 const API_BASE = typeof __API_BASE__ !== "undefined" ? __API_BASE__ : "";
 
+async function readJson(res) {
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
 export async function fetchAllUsage() {
   const res = await fetch(`${API_BASE}/api/usage`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return readJson(res);
 }
 
-export async function fetchProviders() {
-  const res = await fetch(`${API_BASE}/api/providers`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+export async function fetchAccounts() {
+  const res = await fetch(`${API_BASE}/api/accounts`);
+  return readJson(res);
 }
 
-export async function fetchUsage(provider, method, mode) {
-  const params = new URLSearchParams();
-  if (method) params.set("method", method);
-  if (mode) params.set("mode", mode);
-  const qs = params.toString();
-  const res = await fetch(`${API_BASE}/api/usage/${provider}${qs ? `?${qs}` : ""}`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+export async function saveAccount(account) {
+  const res = await fetch(`${API_BASE}/api/accounts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(account),
+  });
+  return readJson(res);
 }
 
-export async function refreshNow() {
-  const res = await fetch(`${API_BASE}/api/refresh`, { method: "POST", body: "{}" });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+export async function removeAccount(id) {
+  const res = await fetch(`${API_BASE}/api/accounts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return readJson(res);
+}
+
+export async function refreshNow(provider = null) {
+  const res = await fetch(`${API_BASE}/api/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider }),
+  });
+  return readJson(res);
 }
 
 export async function getConfig() {
   const res = await fetch(`${API_BASE}/api/config`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return readJson(res);
 }
 
 export async function saveConfig(payload) {
@@ -41,22 +55,5 @@ export async function saveConfig(payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-
-export async function getCredentials() {
-  const res = await fetch(`${API_BASE}/api/credentials`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-
-export async function saveCredentials(creds) {
-  const res = await fetch(`${API_BASE}/api/credentials`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ credentials: creds }),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  return readJson(res);
 }

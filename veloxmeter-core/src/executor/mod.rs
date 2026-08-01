@@ -23,6 +23,8 @@ pub struct FetchConfig {
     pub extra_headers: Vec<(String, String)>,
     /// POST body (rarely used for usage endpoints; kept for completeness).
     pub body: Option<String>,
+    /// HTTP method. Defaults to GET.
+    pub method: String,
 }
 
 impl FetchConfig {
@@ -33,6 +35,7 @@ impl FetchConfig {
             cookie: None,
             extra_headers: vec![],
             body: None,
+            method: "GET".to_string(),
         }
     }
 
@@ -47,35 +50,59 @@ impl FetchConfig {
     }
 }
 
-/// A request that can be executed in a given [`ExecutionMode`].
-pub trait Executor {
-    /// Run the request and return the raw response body.
-    fn execute(&self, cfg: &FetchConfig) -> Result<String>;
-}
-
 /// Dispatch a [`FetchConfig`] through the chosen [`ExecutionMode`].
-pub fn execute(mode: &ExecutionMode, cfg: &FetchConfig) -> Result<String> {
+pub async fn execute(mode: &ExecutionMode, cfg: &FetchConfig) -> Result<String> {
     match mode {
-        ExecutionMode::Local => execute_local(cfg),
-        ExecutionMode::Proxy { url, auth_type, auth_value } => {
-            execute_proxy(cfg, url, auth_type.clone(), auth_value.clone())
-        }
+        ExecutionMode::Local => execute_local(cfg).await,
+        ExecutionMode::Proxy {
+            url,
+            auth_type,
+            auth_value,
+        } => execute_proxy(cfg, url, auth_type.clone(), auth_value.clone()).await,
         ExecutionMode::Ssh {
             host,
             port,
             user,
             auth_type,
             auth_value,
-        } => execute_ssh(cfg, host, *port, user, auth_type, auth_value.clone()),
+        } => {
+            let cfg = cfg.clone();
+            let host = host.clone();
+            let user = user.clone();
+            let auth_type = auth_type.clone();
+            let auth_value = auth_value.clone();
+            let port = *port;
+            tokio::task::spawn_blocking(move || {
+                execute_ssh(&cfg, &host, port, &user, &auth_type, auth_value)
+            })
+            .await
+            .map_err(|e| ProviderError::SshError(format!("ssh worker failed: {e}")))?
+        }
     }
 }
 
 /// Run the request locally using reqwest.
-pub fn execute_local(cfg: &FetchConfig) -> Result<String> {
-    let client = reqwest::blocking::Client::new();
-    let mut req = client
-        .get(&cfg.url)
-        .header(reqwest::header::USER_AGENT, "VeloxMeter/0.1");
+pub async fn execute_local(cfg: &FetchConfig) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
+        .build()?;
+    execute_http(&client, cfg).await
+}
+
+async fn execute_http(client: &reqwest::Client, cfg: &FetchConfig) -> Result<String> {
+    let method = cfg
+        .method
+        .parse::<reqwest::Method>()
+        .map_err(|e| ProviderError::ApiError(format!("invalid method: {e}")))?;
+    let mut req = client.request(method, &cfg.url);
+    if !cfg
+        .extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        req = req.header(reqwest::header::USER_AGENT, "VeloxMeter/0.1");
+    }
     if let Some(a) = &cfg.auth_header {
         req = req.header(reqwest::header::AUTHORIZATION, a);
     }
@@ -85,9 +112,12 @@ pub fn execute_local(cfg: &FetchConfig) -> Result<String> {
     for (k, v) in &cfg.extra_headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let resp = req.send()?;
+    if let Some(body) = &cfg.body {
+        req = req.body(body.clone());
+    }
+    let resp = req.send().await?;
     let status = resp.status();
-    let body = resp.text()?;
+    let body = resp.text().await?;
     if !status.is_success() {
         return Err(ProviderError::ApiError(format!(
             "GET {} -> {status}: {body}",
@@ -98,41 +128,27 @@ pub fn execute_local(cfg: &FetchConfig) -> Result<String> {
 }
 
 /// Run the request through a proxy (HTTP or SOCKS).
-pub fn execute_proxy(
+pub async fn execute_proxy(
     cfg: &FetchConfig,
     proxy_url: &str,
-    _auth_type: Option<String>,
-    _auth_value: Option<String>,
+    auth_type: Option<String>,
+    auth_value: Option<String>,
 ) -> Result<String> {
-    let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
-        ProviderError::ProxyError(format!("invalid proxy url `{proxy_url}`: {e}"))
-    })?;
-    let client = reqwest::blocking::Client::builder()
+    let mut proxy = reqwest::Proxy::all(proxy_url)
+        .map_err(|e| ProviderError::ProxyError(format!("invalid proxy url `{proxy_url}`: {e}")))?;
+    if auth_type.as_deref() == Some("basic") {
+        if let Some(value) = auth_value {
+            let (user, password) = value.split_once(':').unwrap_or((&value, ""));
+            proxy = proxy.basic_auth(user, password);
+        }
+    }
+    let client = reqwest::Client::builder()
         .proxy(proxy)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
         .build()
         .map_err(|e| ProviderError::ProxyError(e.to_string()))?;
-    let mut req = client
-        .get(&cfg.url)
-        .header(reqwest::header::USER_AGENT, "VeloxMeter/0.1");
-    if let Some(a) = &cfg.auth_header {
-        req = req.header(reqwest::header::AUTHORIZATION, a);
-    }
-    if let Some(c) = &cfg.cookie {
-        req = req.header(reqwest::header::COOKIE, c);
-    }
-    for (k, v) in &cfg.extra_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let resp = req.send()?;
-    let status = resp.status();
-    let body = resp.text()?;
-    if !status.is_success() {
-        return Err(ProviderError::ApiError(format!(
-            "GET {} -> {status}: {body}",
-            cfg.url
-        )));
-    }
-    Ok(body)
+    execute_http(&client, cfg).await
 }
 
 /// Run the request on a remote host via SSH, executing `curl` there.
@@ -159,8 +175,8 @@ pub fn execute_ssh(
                 .map_err(|e| ProviderError::SshError(format!("pubkey auth: {e}")))?;
         }
         _ => {
-            let pass = auth_value
-                .ok_or_else(|| ProviderError::SshError("missing password".into()))?;
+            let pass =
+                auth_value.ok_or_else(|| ProviderError::SshError("missing password".into()))?;
             sess.userauth_password(user, &pass)
                 .map_err(|e| ProviderError::SshError(format!("password auth: {e}")))?;
         }
@@ -171,7 +187,7 @@ pub fn execute_ssh(
     }
 
     // Build a curl command that mirrors the local request.
-    let mut cmd = String::from("curl -sS");
+    let mut cmd = format!("curl -sS --max-time 25 -X {}", shell_escape(&cfg.method));
     if let Some(a) = &cfg.auth_header {
         cmd.push_str(&format!(" -H 'Authorization: {}'", shell_escape(a)));
     }
@@ -180,6 +196,9 @@ pub fn execute_ssh(
     }
     for (k, v) in &cfg.extra_headers {
         cmd.push_str(&format!(" -H '{}: {}'", shell_escape(k), shell_escape(v)));
+    }
+    if let Some(body) = &cfg.body {
+        cmd.push_str(&format!(" --data-raw '{}'", shell_escape(body)));
     }
     cmd.push_str(&format!(" '{}'", shell_escape(&cfg.url)));
 
