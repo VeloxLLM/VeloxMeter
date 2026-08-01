@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "veloxmeter-core",
+    "veloxmeter-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["VeloxLLM"]
+description = "Real-time usage & quota monitor for AI coding tools and LLM services"
+repository = "https://github.com/VeloxLLM/VeloxMeter"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.7"
+tower-http = { version = "0.5", features = ["fs", "cors"] }
+tauri = { version = "2", features = [] }

@@ -101,6 +101,20 @@ cargo run --release
 - 同时可在浏览器访问本地 HTTP 服务器地址（`http://localhost:{PORT}`）使用相同 WebUI。
 - 右击系统托盘图标可：显示窗口 / 打开浏览器 / 退出。
 
+### 4. (可选) 前端开发模式
+
+默认情况下 axum 会直接服务 `veloxmeter-tauri/dist/` 中的静态仪表盘（无需 Node）。
+若需修改 React 前端并热更新：
+
+```bash
+cd veloxmeter-tauri/frontend
+npm install
+npm run dev      # 启动 Vite 开发服务器 (http://127.0.0.1:1420)
+npm run build    # 产出到 ../dist (axum 静态服务)
+```
+
+> `dist/` 已内置一份纯原生 JS 的回退仪表盘，未执行 `npm run build` 时同样可用。
+
 ---
 
 ## 🖥️ 运行效果示例
